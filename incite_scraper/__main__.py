@@ -9,11 +9,13 @@ Usage (after: pip install -r requirements.txt && playwright install chromium):
   1) IRIS (Incite): save session — browser opens at login; sign in, then press Enter:
        python -m incite_scraper save-session --portal iris
 
-  2) Mirror from seeds (portal presets or explicit URLs):
-       python -m incite_scraper mirror --portal iris --max-pages 200
+  2) Mirror to PDF (default): breadth-first link crawl, render each HTML page with Chromium:
+       python -m incite_scraper mirror --portal iris --max-pages 400
 
-  Public crawl (no login state):
+  Public crawl (no login state), Help Center example:
        python -m incite_scraper mirror --portal prime_help_center --no-session
+
+  Raw HTML bodies instead of PDF: add --format html
 
 Only archive content your membership permits. Respect site Terms of Service.
 """
@@ -27,11 +29,12 @@ import inspect
 import json
 import re
 import sys
+from collections import deque
 from pathlib import Path
 from urllib.parse import urldefrag, urljoin, urlparse
 
 from bs4 import BeautifulSoup
-from playwright.async_api import async_playwright
+from playwright.async_api import Page, async_playwright
 
 from incite_scraper.portals import get_portal, load_portals
 
@@ -64,16 +67,19 @@ def _same_registrable_domain(a: str, b: str) -> bool:
 
 
 def _extract_links(html: str, base_url: str) -> set[str]:
+    """Collect crawlable URLs from HTML (prefer rendered DOM via page.content())."""
     soup = BeautifulSoup(html, "html.parser")
     out: set[str] = set()
-    for tag in soup.find_all(["a", "link"], href=True):
+    for tag in soup.find_all(["a", "link", "area"], href=True):
         href = tag["href"].strip()
-        if href.startswith(("mailto:", "tel:", "javascript:")):
+        if href.startswith(("mailto:", "tel:", "javascript:", "#")):
             continue
         abs_url = urljoin(base_url, href)
         out.add(_normalize_url(abs_url))
-    for tag in soup.find_all(["iframe", "script", "img", "source"], src=True):
+    for tag in soup.find_all(["iframe", "img", "source", "video", "audio"], src=True):
         src = tag["src"].strip()
+        if not src or src.startswith(("javascript:", "data:")):
+            continue
         abs_url = urljoin(base_url, src)
         out.add(_normalize_url(abs_url))
     return out
@@ -98,6 +104,133 @@ def _guess_extension(content_type: str | None, url: str) -> str:
     if "." in path.split("/")[-1]:
         return Path(path).suffix[:16] or ".bin"
     return ".bin"
+
+
+async def expand_foldables_before_pdf(page: Page, *, settle_ms: int = 400) -> None:
+    """Open common disclosure UIs so `page.pdf()` includes hidden panel content.
+
+    Help-desk sites ship dozens of `aria-expanded="false"` widgets in nav chrome;
+    we scope generic clicks to main/article and cap total work per page so runs
+    cannot stall for minutes on one URL.
+    """
+    click_timeout_ms = 900
+    max_rounds = 5
+    max_bootstrap_clicks_per_round = 12
+    max_radix_clicks_per_round = 8
+    # In-page accordions only — avoids Zendesk header/sidebar megamenus.
+    max_main_aria_clicks = 14
+
+    for _ in range(max_rounds):
+        changed = False
+
+        # Native HTML <details> — set `open` without relying on click targets.
+        try:
+            n = await page.evaluate(
+                """() => {
+                    let c = 0;
+                    for (const d of document.querySelectorAll('details:not([open])')) {
+                        d.setAttribute('open', '');
+                        c++;
+                    }
+                    return c;
+                }"""
+            )
+            if n:
+                changed = True
+        except Exception:
+            pass
+
+        # Bootstrap accordion (collapsed header).
+        acc = page.locator(".accordion-button.collapsed")
+        try:
+            ac = min(await acc.count(), max_bootstrap_clicks_per_round)
+            for i in range(ac):
+                btn = acc.nth(i)
+                try:
+                    if not await btn.is_visible():
+                        continue
+                    await btn.scroll_into_view_if_needed()
+                    await btn.click(timeout=click_timeout_ms)
+                    changed = True
+                    await page.wait_for_timeout(60)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+        # Radix / Headless-style triggers (small cap).
+        for sel in (
+            '[data-state="closed"][role="button"]',
+            "button[data-state='closed']",
+            '[aria-controls][data-state="closed"]',
+        ):
+            loc = page.locator(sel)
+            try:
+                cnt = min(await loc.count(), max_radix_clicks_per_round)
+                for i in range(cnt):
+                    el = loc.nth(i)
+                    try:
+                        if not await el.is_visible():
+                            continue
+                        await el.scroll_into_view_if_needed()
+                        await el.click(timeout=click_timeout_ms)
+                        changed = True
+                        await page.wait_for_timeout(50)
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+
+        # Article/main disclosure toggles only (fast, bounded).
+        try:
+            clicked = await page.evaluate(
+                """(max) => {
+                    const pickRoot = () =>
+                        document.querySelector("main") ||
+                        document.querySelector('[role="main"]') ||
+                        document.querySelector("article") ||
+                        document.querySelector(".article__body") ||
+                        document.querySelector(".article-body") ||
+                        document.body;
+                    const root = pickRoot();
+                    const sel =
+                        'button[aria-expanded="false"],[role="button"][aria-expanded="false"]';
+                    let n = 0;
+                    for (const el of root.querySelectorAll(sel)) {
+                        if (n >= max) break;
+                        const r = el.getBoundingClientRect();
+                        if (r.width < 1 || r.height < 1) continue;
+                        if (r.bottom < 0 || r.top > window.innerHeight) continue;
+                        el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+                        n++;
+                    }
+                    return n;
+                }""",
+                max_main_aria_clicks,
+            )
+            if clicked:
+                changed = True
+                await page.wait_for_timeout(80)
+        except Exception:
+            pass
+
+        if not changed:
+            break
+        await page.wait_for_timeout(100)
+
+    # Lazy panels sometimes mount after expand; nudge layout and settle paint.
+    try:
+        await page.evaluate(
+            """() => {
+                window.scrollTo(0, 0);
+                const h = document.body ? document.body.scrollHeight : 0;
+                window.scrollTo(0, h);
+                window.scrollTo(0, 0);
+            }"""
+        )
+    except Exception:
+        pass
+    await page.wait_for_timeout(settle_ms)
 
 
 def cmd_list_portals(args: argparse.Namespace) -> None:
@@ -197,7 +330,7 @@ async def cmd_mirror(args: argparse.Namespace) -> None:
         seeds_src = raw_seeds if raw_seeds else portal.seeds
     else:
         seeds_src = raw_seeds if raw_seeds else [IRIS_PORTAL_ORIGIN + "/"]
-    seeds = [_normalize_url(u) for u in seeds_src]
+    seeds = list(dict.fromkeys(_normalize_url(u) for u in seeds_src))
 
     if not seeds:
         print(
@@ -234,8 +367,16 @@ async def cmd_mirror(args: argparse.Namespace) -> None:
             file=sys.stderr,
         )
 
+    fmt = args.output_format
+    wait_until = args.wait_until or (
+        "networkidle" if fmt == "pdf" else "domcontentloaded"
+    )
+    timeout_ms = int(args.timeout * 1000)
+    max_depth = args.max_depth
+
     visited: set[str] = set()
-    queue: list[str] = list(seeds)
+    enqueued: set[str] = set(seeds)
+    queue: deque[tuple[str, int]] = deque((u, 0) for u in seeds)
     manifest: list[dict] = []
 
     async with async_playwright() as p:
@@ -247,8 +388,10 @@ async def cmd_mirror(args: argparse.Namespace) -> None:
         page = await context.new_page()
 
         while queue and len(visited) < args.max_pages:
-            url = queue.pop(0)
+            url, depth = queue.popleft()
             if url in visited:
+                continue
+            if max_depth is not None and depth > max_depth:
                 continue
             pu = urlparse(url)
             if pu.scheme not in ("http", "https"):
@@ -257,48 +400,148 @@ async def cmd_mirror(args: argparse.Namespace) -> None:
                 continue
 
             visited.add(url)
+            if not getattr(args, "quiet", False):
+                qsz = len(queue)
+                print(
+                    f"[mirror {len(visited)}/{args.max_pages} queue={qsz}] {url}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             try:
-                resp = await page.goto(url, wait_until="domcontentloaded", timeout=90_000)
+                resp = await page.goto(
+                    url, wait_until=wait_until, timeout=timeout_ms
+                )
             except Exception as e:
-                manifest.append({"url": url, "error": str(e)})
+                manifest.append({"url": url, "depth": depth, "error": str(e)})
                 continue
 
             if resp is None:
                 manifest.append(
-                    {"url": url, "error": "navigation returned no response"}
+                    {
+                        "url": url,
+                        "depth": depth,
+                        "error": "navigation returned no response",
+                    }
                 )
                 continue
 
             status = resp.status
-            ctype = resp.headers.get("content-type")
+            ctype = (resp.headers.get("content-type") or "").split(";")[0].strip()
             body = await resp.body()
 
-            ext = _guess_extension(ctype, url)
             h = hashlib.sha256(url.encode()).hexdigest()[:16]
             safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", pu.path)[:80] or "index"
-            fname = f"{safe_name}_{h}{ext}"
-            fpath = out_root / fname
-            fpath.write_bytes(body)
 
-            manifest.append(
-                {
-                    "url": url,
-                    "status": status,
-                    "content_type": ctype,
-                    "saved_path": str(fpath.relative_to(out_root)),
-                }
+            path_lower = (pu.path or "").lower()
+            looks_pdf = path_lower.endswith(".pdf") or (
+                len(body) >= 4 and body[:4] == b"%PDF"
+            )
+            is_pdf_bytes = looks_pdf or (
+                "application/pdf" in ctype.lower()
+                if ctype
+                else False
             )
 
-            if ctype and "text/html" in ctype.lower():
-                html = body.decode(errors="replace")
-                for link in _extract_links(html, url):
-                    pl = urlparse(link)
-                    if pl.scheme not in ("http", "https"):
-                        continue
-                    if args.same_site_only and not any(_same_registrable_domain(link, s) for s in seeds):
-                        continue
-                    if link not in visited and link not in queue:
-                        queue.append(link)
+            entry: dict = {
+                "url": url,
+                "depth": depth,
+                "status": status,
+                "format": fmt,
+            }
+
+            if is_pdf_bytes:
+                fname = f"{safe_name}_{h}.pdf"
+                fpath = out_root / fname
+                fpath.write_bytes(body)
+                entry["content_type"] = ctype or "application/pdf"
+                entry["capture"] = "native_pdf"
+                entry["saved_path"] = str(fpath.relative_to(out_root))
+                manifest.append(entry)
+                await asyncio.sleep(args.delay)
+                continue
+
+            if fmt == "pdf":
+                fname = f"{safe_name}_{h}.pdf"
+                fpath = out_root / fname
+                foldables_expand_timed_out = False
+                expand_timeout = float(getattr(args, "expand_timeout", 40) or 40)
+                pdf_timeout = float(getattr(args, "pdf_timeout", 240) or 240)
+                if args.expand_foldables:
+                    try:
+                        await asyncio.wait_for(
+                            expand_foldables_before_pdf(page),
+                            timeout=expand_timeout,
+                        )
+                    except asyncio.TimeoutError:
+                        foldables_expand_timed_out = True
+                        if not getattr(args, "quiet", False):
+                            print(
+                                f"  warning: expand_foldables timed out ({expand_timeout}s) — {url}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                try:
+                    await asyncio.wait_for(
+                        page.pdf(
+                            path=str(fpath),
+                            format="Letter",
+                            print_background=True,
+                            margin={
+                                "top": "0.4in",
+                                "bottom": "0.4in",
+                                "left": "0.4in",
+                                "right": "0.4in",
+                            },
+                        ),
+                        timeout=pdf_timeout,
+                    )
+                except asyncio.TimeoutError:
+                    if fpath.exists():
+                        try:
+                            fpath.unlink()
+                        except OSError:
+                            pass
+                    manifest.append(
+                        {
+                            "url": url,
+                            "depth": depth,
+                            "error": f"page.pdf() timed out after {pdf_timeout}s",
+                        }
+                    )
+                    await asyncio.sleep(args.delay)
+                    continue
+                entry["content_type"] = "application/pdf"
+                entry["capture"] = "rendered_pdf"
+                entry["foldables_expanded"] = bool(args.expand_foldables)
+                if foldables_expand_timed_out:
+                    entry["foldables_expand_timeout"] = True
+                entry["saved_path"] = str(fpath.relative_to(out_root))
+            else:
+                ext = _guess_extension(ctype, url)
+                fname = f"{safe_name}_{h}{ext}"
+                fpath = out_root / fname
+                fpath.write_bytes(body)
+                entry["content_type"] = ctype
+                entry["capture"] = "http_body"
+                entry["saved_path"] = str(fpath.relative_to(out_root))
+
+            manifest.append(entry)
+
+            html_for_links = await page.content()
+            for link in _extract_links(html_for_links, url):
+                pl = urlparse(link)
+                if pl.scheme not in ("http", "https"):
+                    continue
+                if args.same_site_only and not any(
+                    _same_registrable_domain(link, s) for s in seeds
+                ):
+                    continue
+                next_depth = depth + 1
+                if max_depth is not None and next_depth > max_depth:
+                    continue
+                if link not in visited and link not in enqueued:
+                    enqueued.add(link)
+                    queue.append((link, next_depth))
 
             await asyncio.sleep(args.delay)
 
@@ -307,7 +550,7 @@ async def cmd_mirror(args: argparse.Namespace) -> None:
     manifest_path = out_root / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     print(
-        f"Wrote {len(manifest)} responses under {out_root}; manifest: {manifest_path}",
+        f"Wrote {len(manifest)} captures ({fmt}) under {out_root}; manifest: {manifest_path}",
         flush=True,
     )
 
@@ -392,8 +635,65 @@ def main() -> None:
         default=None,
         help="Output directory (default: ./mirror_output or portal mirror_dir).",
     )
-    p_mirror.add_argument("--max-pages", type=int, default=150)
+    p_mirror.add_argument(
+        "--max-pages",
+        type=int,
+        default=400,
+        help="Max URLs to visit (breadth-first). Increase for full-site crawls.",
+    )
+    p_mirror.add_argument(
+        "--max-depth",
+        type=int,
+        default=None,
+        help="Max link hops from seed URLs (default: unlimited within --max-pages).",
+    )
     p_mirror.add_argument("--delay", type=float, default=0.35, help="Seconds between requests.")
+    p_mirror.add_argument(
+        "--format",
+        dest="output_format",
+        choices=("pdf", "html"),
+        default="pdf",
+        help="pdf: render each HTML page to PDF (default). html: save raw HTTP bodies.",
+    )
+    p_mirror.add_argument(
+        "--wait-until",
+        choices=("domcontentloaded", "load", "networkidle"),
+        default=None,
+        help="Navigation wait (default: networkidle for pdf, domcontentloaded for html).",
+    )
+    p_mirror.add_argument(
+        "--timeout",
+        type=int,
+        default=90,
+        metavar="SEC",
+        help="Per-page navigation timeout in seconds (default: 90).",
+    )
+    p_mirror.add_argument(
+        "--no-expand-foldables",
+        dest="expand_foldables",
+        action="store_false",
+        default=True,
+        help="Skip accordion/disclosure expansion before PDF (default: expand).",
+    )
+    p_mirror.add_argument(
+        "--expand-timeout",
+        type=float,
+        default=40.0,
+        metavar="SEC",
+        help="Max seconds for foldable expansion per page (default: 40).",
+    )
+    p_mirror.add_argument(
+        "--pdf-timeout",
+        type=float,
+        default=240.0,
+        metavar="SEC",
+        help="Max seconds for Chromium page.pdf() per page (default: 240).",
+    )
+    p_mirror.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress stderr progress lines [mirror k/N …].",
+    )
     p_mirror.add_argument(
         "--same-site-only",
         action="store_true",

@@ -49,10 +49,28 @@ python -m incite_scraper save-session --portal iris
 # Writes sessions/iris.json (see list-portals)
 ```
 
-**2. Mirror from preset seeds**
+**2. Mirror from preset seeds (PDF by default)**
+
+Each visited HTML page is **printed to PDF** via Playwright (`rendered_pdf`). Before printing, the tool **opens common foldables** (native `<details>`, Bootstrap `.accordion-button.collapsed`, `aria-expanded="false"` buttons, and Radix-style `[data-state="closed"]` triggers) so accordion body text appears in the PDF. Disable with **`--no-expand-foldables`** if a site misbehaves. URLs that **are** PDFs over HTTP are saved as-is (`native_pdf`). The crawler **walks links breadth-first** from the portal seeds: same-registrable-domain only unless you pass `--no-same-site-only`. Duplicate URLs are skipped; use **`--max-pages`** (default **400**) to cap total pages, and **`--max-depth`** to cap hops from seeds (omit for unlimited depth within that cap).
 
 ```bash
-python -m incite_scraper mirror --portal iris --max-pages 400
+python -m incite_scraper mirror --portal iris --max-pages 600
+python -m incite_scraper mirror --portal prime_help_center --no-session --max-pages 500
+```
+
+Stuck on “network idle” (live chat / analytics)? Use faster loads:
+
+```bash
+python -m incite_scraper mirror --portal prime_help_center --no-session \
+  --wait-until domcontentloaded --timeout 120
+```
+
+**Long runs / “hanging”:** each page can take a while (foldables + `page.pdf()`). The tool prints **`[mirror k/N queue=Q] URL`** to **stderr** as it goes. Foldable expansion is **capped** and scoped to `main`/article so help-desk nav does not trigger hundreds of slow clicks. If a page is still pathological, use **`--no-expand-foldables`**, raise **`--pdf-timeout`** (seconds), or lower **`--expand-timeout`**. **`--quiet`** hides progress lines.
+
+Legacy raw HTML capture (no PDF):
+
+```bash
+python -m incite_scraper mirror --portal iris --format html
 ```
 
 Override output or seeds when needed:
@@ -80,7 +98,9 @@ TaxDome, Guardian Law, Fundability welcome mail, and one-off portal links often 
 
 ## Output
 
-Mirrors write captured responses under each portal’s `mirror_dir` (or `--out`) plus **`manifest.json`**.
+Mirrors write **`.pdf`** files (or `.html` / other extensions with `--format html`) under each portal’s `mirror_dir` (or `--out`) plus **`manifest.json`**. Each manifest row includes `capture` (`rendered_pdf` | `native_pdf` | `http_body`), `depth`, and `url`.
+
+Video or DRM streams are **not** converted to PDF; only what loads as a normal web document or direct PDF link is captured.
 
 Never commit `sessions/`, `auth-state.json`, or `mirror_output/`.
 
