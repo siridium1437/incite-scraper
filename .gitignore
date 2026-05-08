@@ -1,0 +1,8 @@
+.env
+mirror_output/
+auth-state.json
+playwright-state.json
+__pycache__/
+*.pyc
+.venv/
+venv/
