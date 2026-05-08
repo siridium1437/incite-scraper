@@ -1,0 +1,135 @@
+{
+  "version": 1,
+  "description": "Membership and discovery entry points for Incite / PRIME archival (see README). Placeholders use access=pending until you have product access.",
+  "portals": [
+    {
+      "id": "iris",
+      "label": "Incite Tax — IRIS client portal",
+      "description": "Resources, onboarding docs, uploaded files, secure messages, client materials.",
+      "access": "ready",
+      "automate": true,
+      "requires_auth": true,
+      "login_url": "https://irisportal.incitetax.com/login",
+      "seeds": [
+        "https://irisportal.incitetax.com/",
+        "https://iris.incitetax.com/",
+        "https://incitetax.com/client-login/"
+      ],
+      "session_file": "sessions/iris.json",
+      "mirror_dir": "mirror_output/iris"
+    },
+    {
+      "id": "prime_learn",
+      "label": "PRIME Learn / My Library",
+      "description": "Course-style content, videos, modules, seminar materials (login required when entitled).",
+      "access": "pending",
+      "automate": true,
+      "requires_auth": true,
+      "login_url": "https://learn.primecorporateservices.com/login",
+      "seeds": [
+        "https://learn.primecorporateservices.com/",
+        "https://learn.primecorporateservices.com/library"
+      ],
+      "session_file": "sessions/prime_learn.json",
+      "mirror_dir": "mirror_output/prime_learn"
+    },
+    {
+      "id": "prime_fundability",
+      "label": "Fundability / business credit (prime.fundability.com)",
+      "description": "Score reports, training, guides, funding roadmap — when purchased.",
+      "access": "pending",
+      "automate": true,
+      "requires_auth": true,
+      "login_url": "https://prime.fundability.com/",
+      "seeds": [
+        "https://prime.fundability.com/"
+      ],
+      "session_file": "sessions/prime_fundability.json",
+      "mirror_dir": "mirror_output/prime_fundability"
+    },
+    {
+      "id": "prime_estate_plan",
+      "label": "PRIME estate plan portal",
+      "description": "Generated estate documents, worksheets, instructions — when EP purchased.",
+      "access": "pending",
+      "automate": true,
+      "requires_auth": true,
+      "login_url": "https://estateplan.primecorporateservices.com/",
+      "seeds": [
+        "https://estateplan.primecorporateservices.com/"
+      ],
+      "session_file": "sessions/prime_estate_plan.json",
+      "mirror_dir": "mirror_output/prime_estate_plan"
+    },
+    {
+      "id": "prime_help_center",
+      "label": "PRIME Help Center (public)",
+      "description": "Category index linking to services and support; use to discover product-specific portals.",
+      "access": "public",
+      "automate": true,
+      "requires_auth": false,
+      "login_url": null,
+      "seeds": [
+        "https://help.primecorporateservices.com/en/"
+      ],
+      "session_file": null,
+      "mirror_dir": "mirror_output/prime_help_center"
+    },
+    {
+      "id": "incite_public",
+      "label": "Incite Tax marketing & blog (public)",
+      "description": "Public guides, blog, lead magnets — not membership-exclusive but easy to archive.",
+      "access": "public",
+      "automate": true,
+      "requires_auth": false,
+      "login_url": null,
+      "seeds": [
+        "https://incitetax.com/",
+        "https://incitetax.com/incite-tax-blog/"
+      ],
+      "session_file": null,
+      "mirror_dir": "mirror_output/incite_public"
+    },
+    {
+      "id": "prime_public_resources",
+      "label": "PRIME resource library (public)",
+      "description": "Public business resource articles.",
+      "access": "public",
+      "automate": true,
+      "requires_auth": false,
+      "login_url": null,
+      "seeds": [
+        "https://primecorporateservices.com/resource/",
+        "https://primecorporateservices.com/"
+      ],
+      "session_file": null,
+      "mirror_dir": "mirror_output/prime_public_resources"
+    },
+    {
+      "id": "taxdome_guardian_manual",
+      "label": "TaxDome / Guardian Law (email-driven)",
+      "description": "Unlimited estate plan workflow: portal URL comes from invitation email. Archive manually or extend seeds when you have URLs.",
+      "access": "manual",
+      "automate": false,
+      "requires_auth": true,
+      "login_url": null,
+      "seeds": [],
+      "session_file": "sessions/taxdome_placeholder.json",
+      "mirror_dir": "mirror_output/taxdome_guardian"
+    },
+    {
+      "id": "facebook_grow_your_wealth",
+      "label": "Facebook — Grow Your Wealth (private group)",
+      "description": "Community Q&A and updates; do not automate aggressively — prefer manual saves due to ToS/risk.",
+      "access": "manual",
+      "automate": false,
+      "requires_auth": true,
+      "login_url": null,
+      "seeds": [
+        "https://www.facebook.com/groups/incitetaxgrowyourwealth/"
+      ],
+      "session_file": "sessions/facebook_placeholder.json",
+      "mirror_dir": "mirror_output/facebook_grow_your_wealth"
+    }
+  ]
+}

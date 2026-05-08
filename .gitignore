@@ -1,5 +1,6 @@
 .env
 mirror_output/
+sessions/
 auth-state.json
 playwright-state.json
 __pycache__/

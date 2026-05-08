@@ -3,14 +3,17 @@ CLI for saving a logged-in browser session and mirroring allowed pages.
 
 Usage (after: pip install -r requirements.txt && playwright install chromium):
 
-  1) IRIS (Incite): save session — browser opens at login; sign in, then press Enter:
-       python -m incite_scraper save-session \\
-         --start-url https://irisportal.incitetax.com/login
+  List configured portals:
+       python -m incite_scraper list-portals
 
-  2) Mirror from seeds (use your real dashboard/library URLs after you explore the app):
-       python -m incite_scraper mirror --state-file ./auth-state.json \\
-         --seeds https://irisportal.incitetax.com/ \\
-         --out ./mirror_output --max-pages 200
+  1) IRIS (Incite): save session — browser opens at login; sign in, then press Enter:
+       python -m incite_scraper save-session --portal iris
+
+  2) Mirror from seeds (portal presets or explicit URLs):
+       python -m incite_scraper mirror --portal iris --max-pages 200
+
+  Public crawl (no login state):
+       python -m incite_scraper mirror --portal prime_help_center --no-session
 
 Only archive content your membership permits. Respect site Terms of Service.
 """
@@ -20,6 +23,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import inspect
 import json
 import re
 import sys
@@ -28,6 +32,8 @@ from urllib.parse import urldefrag, urljoin, urlparse
 
 from bs4 import BeautifulSoup
 from playwright.async_api import async_playwright
+
+from incite_scraper.portals import get_portal, load_portals
 
 DEFAULT_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -94,14 +100,73 @@ def _guess_extension(content_type: str | None, url: str) -> str:
     return ".bin"
 
 
+def cmd_list_portals(args: argparse.Namespace) -> None:
+    meta, by_id = load_portals(args.config)
+    desc = meta.get("description", "")
+    if desc:
+        print(desc, end="\n\n", flush=True)
+    for pid in sorted(by_id):
+        p = by_id[pid]
+        login = p.login_url or "—"
+        sess = p.session_file or "—"
+        print(f"{p.id}", flush=True)
+        print(f"  label:      {p.label}", flush=True)
+        print(f"  access:     {p.access}", flush=True)
+        print(f"  automate:   {p.automate}", flush=True)
+        print(f"  auth:       {'required' if p.requires_auth else 'none (public)'}", flush=True)
+        print(f"  login_url:  {login}", flush=True)
+        print(f"  session:    {sess}", flush=True)
+        print(f"  mirror_dir: {p.mirror_dir}", flush=True)
+        print(flush=True)
+
+
 async def cmd_save_session(args: argparse.Namespace) -> None:
-    out = Path(args.state_file).expanduser().resolve()
+    config_path = getattr(args, "config", None)
+    portal = None
+    if getattr(args, "portal", None):
+        portal = get_portal(args.portal, config_path)
+        if not portal.automate:
+            print(
+                f"Portal {portal.id!r} is not automatable (manual workflow).",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        if not portal.requires_auth:
+            print(
+                "This portal has no login capture; use "
+                "`python -m incite_scraper mirror --portal "
+                f"{portal.id}` (public mirrors skip session storage).",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        if not portal.login_url or not portal.session_file:
+            print(
+                f"Portal {portal.id!r} has no login_url/session_file; cannot save-session.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+
+    if portal:
+        start_url = args.start_url or portal.login_url
+        state_target = args.state_file or portal.session_file
+        assert start_url and state_target
+    else:
+        start_url = args.start_url or IRIS_LOGIN_URL
+        state_target = args.state_file or "./auth-state.json"
+
+    if portal and portal.access == "pending":
+        print(
+            f"Note: portal {portal.id!r} is access=pending — continue only if you can sign in.",
+            file=sys.stderr,
+        )
+
+    out = Path(state_target).expanduser().resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=bool(args.headless))
         context = await browser.new_context(user_agent=DEFAULT_UA)
         page = await context.new_page()
-        await page.goto(args.start_url, wait_until="networkidle", timeout=120_000)
+        await page.goto(start_url, wait_until="networkidle", timeout=120_000)
         if not args.headless:
             print(
                 "Log in completely in the browser window. When you see your "
@@ -115,13 +180,59 @@ async def cmd_save_session(args: argparse.Namespace) -> None:
 
 
 async def cmd_mirror(args: argparse.Namespace) -> None:
-    state_path = Path(args.state_file).expanduser().resolve()
-    if not state_path.is_file():
-        print(f"Missing state file: {state_path}", file=sys.stderr)
-        sys.exit(1)
-    out_root = Path(args.out).expanduser().resolve()
+    config_path = getattr(args, "config", None)
+    portal = None
+    if getattr(args, "portal", None):
+        portal = get_portal(args.portal, config_path)
+        if not portal.automate:
+            print(
+                f"Portal {portal.id!r} is not automatable ({portal.access}); "
+                "see portals.json / README for manual steps.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+
+    raw_seeds = list(args.seeds or [])
+    if portal:
+        seeds_src = raw_seeds if raw_seeds else portal.seeds
+    else:
+        seeds_src = raw_seeds if raw_seeds else [IRIS_PORTAL_ORIGIN + "/"]
+    seeds = [_normalize_url(u) for u in seeds_src]
+
+    if not seeds:
+        print(
+            "No seed URLs (add seeds to portals.json or pass --seeds …).",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    no_session = bool(getattr(args, "no_session", False))
+    if portal and portal.requires_auth is False:
+        no_session = True
+
+    if portal:
+        out_root = Path(args.out or portal.mirror_dir).expanduser().resolve()
+        state_arg = args.state_file or portal.session_file
+    else:
+        out_root = Path(args.out or "./mirror_output").expanduser().resolve()
+        state_arg = args.state_file or "./auth-state.json"
+
+    state_path: Path | None
+    if no_session:
+        state_path = None
+    else:
+        state_path = Path(state_arg).expanduser().resolve() if state_arg else None
+        if not state_path or not state_path.is_file():
+            print(f"Missing state file: {state_path}", file=sys.stderr)
+            sys.exit(1)
+
     out_root.mkdir(parents=True, exist_ok=True)
-    seeds = [_normalize_url(u) for u in args.seeds]
+
+    if portal and portal.access == "pending":
+        print(
+            f"Note: portal {portal.id!r} is access=pending — mirror may stop at login walls.",
+            file=sys.stderr,
+        )
 
     visited: set[str] = set()
     queue: list[str] = list(seeds)
@@ -129,10 +240,10 @@ async def cmd_mirror(args: argparse.Namespace) -> None:
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
-        context = await browser.new_context(
-            storage_state=str(state_path),
-            user_agent=DEFAULT_UA,
-        )
+        ctx_kwargs: dict = {"user_agent": DEFAULT_UA}
+        if state_path is not None:
+            ctx_kwargs["storage_state"] = str(state_path)
+        context = await browser.new_context(**ctx_kwargs)
         page = await context.new_page()
 
         while queue and len(visited) < args.max_pages:
@@ -152,9 +263,15 @@ async def cmd_mirror(args: argparse.Namespace) -> None:
                 manifest.append({"url": url, "error": str(e)})
                 continue
 
-            status = resp.status if resp else None
-            ctype = resp.headers.get("content-type") if resp else None
-            body = await resp.body() if resp else b""
+            if resp is None:
+                manifest.append(
+                    {"url": url, "error": "navigation returned no response"}
+                )
+                continue
+
+            status = resp.status
+            ctype = resp.headers.get("content-type")
+            body = await resp.body()
 
             ext = _guess_extension(ctype, url)
             h = hashlib.sha256(url.encode()).hexdigest()[:16]
@@ -196,19 +313,43 @@ async def cmd_mirror(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    cfg_parent = argparse.ArgumentParser(add_help=False)
+    cfg_parent.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Path to portals.json (default: bundled incite_scraper/portals.json).",
+    )
+
     parser = argparse.ArgumentParser(description="Membership session save + mirror.")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_save = sub.add_parser("save-session", help="Open browser; save storage state after login.")
+    p_list = sub.add_parser(
+        "list-portals",
+        parents=[cfg_parent],
+        help="Show portal ids from portals.json (labels, access, URLs).",
+    )
+    p_list.set_defaults(func=cmd_list_portals)
+
+    p_save = sub.add_parser(
+        "save-session",
+        parents=[cfg_parent],
+        help="Open browser; save storage state after login.",
+    )
+    p_save.add_argument(
+        "--portal",
+        default=None,
+        help="Use login_url and session_file from portals.json (e.g. iris, prime_learn).",
+    )
     p_save.add_argument(
         "--start-url",
-        default=IRIS_LOGIN_URL,
-        help=f"Login or portal URL (default: IRIS {IRIS_LOGIN_URL}).",
+        default=None,
+        help=f"Login URL (default: IRIS {IRIS_LOGIN_URL} if --portal omitted).",
     )
     p_save.add_argument(
         "--state-file",
-        default="./auth-state.json",
-        help="Where to write Playwright storage state (cookies, localStorage).",
+        default=None,
+        help="Where to write Playwright storage state (default: ./auth-state.json or portal preset).",
     )
     p_save.add_argument(
         "--headless",
@@ -217,18 +358,40 @@ def main() -> None:
     )
     p_save.set_defaults(func=cmd_save_session)
 
-    p_mirror = sub.add_parser("mirror", help="Fetch pages using saved session.")
-    p_mirror.add_argument("--state-file", default="./auth-state.json")
+    p_mirror = sub.add_parser(
+        "mirror",
+        parents=[cfg_parent],
+        help="Fetch pages using saved session (or --no-session for public portals).",
+    )
+    p_mirror.add_argument(
+        "--portal",
+        default=None,
+        help="Use seeds, mirror_dir, session from portals.json.",
+    )
+    p_mirror.add_argument(
+        "--state-file",
+        default=None,
+        help="Playwright storage state path (default: ./auth-state.json or portal preset).",
+    )
+    p_mirror.add_argument(
+        "--no-session",
+        action="store_true",
+        help="Do not load cookies (implies public crawl; also default for requires_auth=false portals).",
+    )
     p_mirror.add_argument(
         "--seeds",
-        nargs="+",
-        default=[IRIS_PORTAL_ORIGIN + "/"],
+        nargs="*",
+        default=[],
+        metavar="URL",
         help=(
-            "Starting URLs after login (dashboard, library, etc.). "
-            f"Default: {IRIS_PORTAL_ORIGIN}/"
+            "Starting URLs (default: IRIS home if no --portal; else portal seeds)."
         ),
     )
-    p_mirror.add_argument("--out", default="./mirror_output")
+    p_mirror.add_argument(
+        "--out",
+        default=None,
+        help="Output directory (default: ./mirror_output or portal mirror_dir).",
+    )
     p_mirror.add_argument("--max-pages", type=int, default=150)
     p_mirror.add_argument("--delay", type=float, default=0.35, help="Seconds between requests.")
     p_mirror.add_argument(
@@ -246,7 +409,11 @@ def main() -> None:
     p_mirror.set_defaults(func=cmd_mirror)
 
     args = parser.parse_args()
-    asyncio.run(args.func(args))
+    fn = args.func
+    if inspect.iscoroutinefunction(fn):
+        asyncio.run(fn(args))
+    else:
+        fn(args)
 
 
 if __name__ == "__main__":
